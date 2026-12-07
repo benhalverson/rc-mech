@@ -447,6 +447,172 @@ def test_cancellation_waits_for_running_transfer_to_exit(
     assert manager.capacity == "available"
 
 
+@pytest.mark.parametrize("terminal_state", ["cancelled", "interrupted"])
+def test_execution_handoff_keeps_attempt_ownership(
+    worker_settings: WorkerSettings,
+    submission_factory: SubmissionFactory,
+    artifact_factory: ArtifactFactory,
+    terminal_state: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tasks = _Tasks()
+    now = [100.0]
+    executor = _Executor(artifact_factory)
+    transfers = _Transfers()
+    manager = _manager(
+        worker_settings,
+        executor,
+        transfers,
+        start_task=tasks.start,
+        clock=lambda: now[0],
+    )
+    first = submission_factory()
+    second = submission_factory(attemptId="77777777-7777-4777-8777-777777777777")
+
+    def interrupt_at_handoff(message: str) -> None:
+        event = json.loads(message)
+        if (
+            event["event"] != "transfer-completed"
+            or event["role"] != "frame-manifest"
+            or event["attemptId"] != first.attempt_id
+        ):
+            return
+        # Observe the manifest commit before the transfer can schedule execution.
+        if terminal_state == "cancelled":
+            assert manager.cancel(_cancel(first)).state == "cancel-requested"
+        else:
+            now[0] += worker_settings.watchdog_seconds + 1
+            assert manager.expire_stale()
+        assert manager.capacity == "busy"
+        with pytest.raises(JobRejectedError) as busy:
+            manager.submit(second)
+        assert busy.value.error.code == "GPU_CAPACITY_BUSY"
+
+    monkeypatch.setattr(jobs_module.logger, "info", interrupt_at_handoff)
+    manager.submit(first)
+    for _ in range(2):
+        manager.deliver_grant(_grant(first, manager.status(first)))
+        transfer = tasks.pending[0]
+        tasks.run_next()
+    execute = tasks.pending[0]
+    tasks.run_next()
+    assert executor.calls == []
+    assert manager.status(first).state == terminal_state
+    assert manager.capacity == "available"
+    submitted = manager.submit(second)
+    transfer()
+    execute()
+    assert manager.status(second) == submitted
+    assert executor.calls == []
+    assert len(transfers.downloaded_urls) == 2
+    assert manager.capacity == "busy"
+    workspace = worker_settings.state_root / "jobs" / second.attempt_id
+    assert not workspace.exists()
+
+    for _ in range(2):
+        manager.deliver_grant(_grant(second, manager.status(second)))
+        tasks.run_next()
+    assert executor.calls == []
+    tasks.run_next()
+    assert executor.calls == [
+        (
+            second,
+            ExecutionInput(
+                workspace / "prepared.track.mp4", workspace / "prepared.frames.json.gz"
+            ),
+        )
+    ]
+    manager.deliver_grant(_grant(second, manager.status(second)))
+    tasks.run_next()
+    assert manager.status(second).state == "completed"
+    assert manager.capacity == "available"
+
+
+@pytest.mark.parametrize("recovery", ["cancel", "watchdog"])
+def test_failed_manifest_journal_write_allows_capacity_recovery(
+    worker_settings: WorkerSettings,
+    submission_factory: SubmissionFactory,
+    artifact_factory: ArtifactFactory,
+    recovery: str,
+) -> None:
+    tasks = _Tasks()
+    now = [100.0]
+    executor = _Executor(artifact_factory)
+    manager = _manager(
+        worker_settings,
+        executor,
+        _Transfers(),
+        start_task=tasks.start,
+        clock=lambda: now[0],
+    )
+    first = submission_factory()
+    manager.deliver_grant(_grant(first, manager.submit(first)))
+    tasks.run_next()
+    manager.deliver_grant(_grant(first, manager.status(first)))
+    pending = worker_settings.state_root / "execution-state.pending"
+    pending.mkdir()
+    with pytest.raises(IsADirectoryError):
+        tasks.run_next()
+    pending.rmdir()
+    assert tasks.pending == []
+    assert executor.calls == []
+
+    if recovery == "cancel":
+        assert manager.cancel(_cancel(first)).state == "cancelled"
+    else:
+        now[0] += worker_settings.watchdog_seconds + 1
+        assert manager.expire_stale()
+    assert manager.capacity == "available"
+    second = submission_factory(attemptId="77777777-7777-4777-8777-777777777777")
+    assert manager.submit(second).state == "transfer-grant-required"
+
+
+def test_cancellation_can_arrive_while_output_is_staged(
+    worker_settings: WorkerSettings,
+    submission_factory: SubmissionFactory,
+    artifact_factory: ArtifactFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tasks = _Tasks()
+    manager = _manager(
+        worker_settings,
+        _Executor(artifact_factory),
+        _Transfers(),
+        start_task=tasks.start,
+    )
+    submission = submission_factory()
+    manager.submit(submission)
+    for _ in range(2):
+        manager.deliver_grant(_grant(submission, manager.status(submission)))
+        tasks.run_next()
+
+    staging = threading.Event()
+    resume = threading.Event()
+    read_bytes = Path.read_bytes
+
+    def pause_read(path: Path) -> bytes:
+        staging.set()
+        assert resume.wait(timeout=5)
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", pause_read)
+    worker = threading.Thread(target=tasks.run_next)
+    worker.start()
+    try:
+        assert staging.wait(timeout=5)
+        assert manager.cancel(_cancel(submission)).state == "cancel-requested"
+        assert manager.capacity == "busy"
+    finally:
+        resume.set()
+        worker.join(timeout=5)
+
+    assert manager.status(submission).state == "cancelled"
+    assert manager.capacity == "available"
+    workspace = worker_settings.state_root / "jobs" / submission.attempt_id
+    assert not (workspace / "observations.json.gz").exists()
+    assert not (workspace / "observations.json.pending").exists()
+
+
 def test_failed_transfer_finishes_a_pending_cancellation(
     worker_settings: WorkerSettings,
     submission_factory: SubmissionFactory,
@@ -709,13 +875,10 @@ def test_output_transfer_without_an_artifact_fails_safely(
         _Executor(artifact_factory),
         _Transfers(),
     )
-    manager.submit(submission)
-
-    manager._transfer(
-        "https://r2.example/output",
-        "observation-artifact",
-        "99999999-9999-4999-8999-999999999999",
+    grant = _grant(submission, manager.submit(submission)).model_copy(
+        update={"role": "observation-artifact", "method": "PUT"}
     )
+    manager._transfer(submission, threading.Event(), grant)
 
     status = manager.status(_identity(submission))
     assert status.state == "transfer-grant-required"

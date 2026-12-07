@@ -373,6 +373,27 @@ def test_executor_uses_the_profile_prompt_semantics(
     assert settings_seen[0].sam31_box_prompt is box_prompt
 
 
+@pytest.mark.parametrize(
+    ("preprocessing", "message"),
+    [
+        ("fixed-track-view-motion-crops.v1", "matching consistency calibration"),
+        ("fixed-track-view-frames.v1", "matching crop preprocessing"),
+    ],
+)
+def test_executor_rejects_inconsistent_motion_profile(
+    profile: InferenceProfile, preprocessing: str, message: str
+) -> None:
+    inconsistent = profile.model_copy(
+        update={
+            "precision": "bfloat16",
+            "prompt_semantics": "motion-box-proposals.v1",
+            "preprocessing": preprocessing,
+        }
+    )
+    with pytest.raises(ValueError, match=message):
+        Sam31TrackingExecutor(inconsistent, Path("unused.pt"))
+
+
 @pytest.mark.parametrize("precision", ["float32", "float16"])
 def test_executor_rejects_unsupported_precision_before_loading_provider(
     profile: InferenceProfile,
