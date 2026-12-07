@@ -25,6 +25,11 @@ describe('DrivingAnalysisRequestIdentityCapability', () => {
 		const capability = TestBed.inject(DrivingAnalysisRequestIdentityCapability);
 		const first = capability.requestId(command());
 		expect(capability.requestId(command())).toBe(first);
+		const secondSession = { ...command(), driveSessionId: 'drive-2' };
+		const second = capability.requestId(secondSession);
+		capability.clear('drive-2');
+		expect(capability.requestId(secondSession)).not.toBe(second);
+		expect(capability.requestId(command())).toBe(first);
 		expect(
 			capability.requestId({
 				...command(),
