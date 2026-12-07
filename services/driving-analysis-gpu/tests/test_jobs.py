@@ -528,6 +528,45 @@ def test_execution_handoff_keeps_attempt_ownership(
     assert manager.capacity == "available"
 
 
+@pytest.mark.parametrize("recovery", ["cancel", "watchdog"])
+def test_failed_manifest_journal_write_allows_capacity_recovery(
+    worker_settings: WorkerSettings,
+    submission_factory: SubmissionFactory,
+    artifact_factory: ArtifactFactory,
+    recovery: str,
+) -> None:
+    tasks = _Tasks()
+    now = [100.0]
+    executor = _Executor(artifact_factory)
+    manager = _manager(
+        worker_settings,
+        executor,
+        _Transfers(),
+        start_task=tasks.start,
+        clock=lambda: now[0],
+    )
+    first = submission_factory()
+    manager.deliver_grant(_grant(first, manager.submit(first)))
+    tasks.run_next()
+    manager.deliver_grant(_grant(first, manager.status(first)))
+    pending = worker_settings.state_root / "execution-state.pending"
+    pending.mkdir()
+    with pytest.raises(IsADirectoryError):
+        tasks.run_next()
+    pending.rmdir()
+    assert tasks.pending == []
+    assert executor.calls == []
+
+    if recovery == "cancel":
+        assert manager.cancel(_cancel(first)).state == "cancelled"
+    else:
+        now[0] += worker_settings.watchdog_seconds + 1
+        assert manager.expire_stale()
+    assert manager.capacity == "available"
+    second = submission_factory(attemptId="77777777-7777-4777-8777-777777777777")
+    assert manager.submit(second).state == "transfer-grant-required"
+
+
 def test_cancellation_can_arrive_while_output_is_staged(
     worker_settings: WorkerSettings,
     submission_factory: SubmissionFactory,

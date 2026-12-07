@@ -357,9 +357,11 @@ class JobManager:
                         }
                     )
                     self._physical_busy = False
-                # The queued executor inherits the manifest transfer's reservation.
-                self._worker_running = start_execution
+                # Transfer work is done. Reserve its successor only after the
+                # journal write succeeds, within this same critical section.
+                self._worker_running = False
                 self._persist()
+                self._worker_running = start_execution
                 self._log_event("transfer-completed", role=role)
         except (JobRejectedError, TransferFailureError):
             with self._lock:
