@@ -166,9 +166,9 @@ class JobManager:
             )
             self._worker_running = True
             self._touch()
-            url = command.url
-            role = command.role
-        self._start_task(lambda: self._transfer(url, role, command.transfer_request_id))
+            submission = journal.submission
+            cancelled = self._cancelled
+        self._start_task(lambda: self._transfer(submission, cancelled, command))
         return self.status(command)
 
     def cancel(self, command: CancelCommand) -> JobStatus:
@@ -269,59 +269,64 @@ class JobManager:
 
     def _transfer(
         self,
-        url: str,
-        role: TransferRole,
-        transfer_request_id: str,
+        submission: TrackingJobSubmission,
+        cancelled: threading.Event,
+        command: TransferGrantCommand,
     ) -> None:
+        role = command.role
         start_execution = False
         try:
             with self._lock:
                 journal = self._require_journal()
-                submission = journal.submission
+                if not self._same_identity(submission, journal.submission):
+                    return
                 job_root = self._job_root(submission.attempt_id)
                 job_root.mkdir(mode=0o700, parents=True, exist_ok=True)
             if role == "prepared-media":
                 prepared = submission.tracking_request.prepared
                 destination = job_root / "prepared.track.mp4"
                 self.transfers.download(
-                    url,
+                    command.url,
                     destination,
                     expected_bytes=prepared.byte_count,
                     expected_checksum=prepared.checksum_sha256,
                     max_bytes=self.settings.max_input_bytes,
                     timeout_seconds=self.settings.transfer_timeout_seconds,
-                    cancelled=self._cancelled.is_set,
+                    cancelled=cancelled.is_set,
                 )
             elif role == "frame-manifest":
                 prepared = submission.tracking_request.prepared
                 destination = job_root / "prepared.frames.json.gz"
                 self.transfers.download(
-                    url,
+                    command.url,
                     destination,
                     expected_bytes=prepared.frame_manifest_byte_count,
                     expected_checksum=prepared.frame_manifest_checksum_sha256,
                     max_bytes=self.settings.max_input_bytes,
                     timeout_seconds=self.settings.transfer_timeout_seconds,
-                    cancelled=self._cancelled.is_set,
+                    cancelled=cancelled.is_set,
                 )
             else:
                 artifact = _require_artifact(journal)
                 segment = artifact.segment
                 self.transfers.upload(
-                    url,
+                    command.url,
                     self._output_path(submission.attempt_id),
                     expected_bytes=segment.byte_count,
                     expected_checksum=segment.checksum_sha256,
                     max_bytes=self.settings.max_output_bytes,
                     timeout_seconds=self.settings.transfer_timeout_seconds,
-                    cancelled=self._cancelled.is_set,
+                    cancelled=cancelled.is_set,
                 )
             with self._lock:
-                journal = self._require_journal()
-                if self._cancelled.is_set() or journal.state != "transferring":
+                journal = self._require_identity(submission)
+                if cancelled.is_set() or journal.state != "transferring":
                     self._finish_cancelled_or_interrupted()
                     return
-                completed = (*journal.completed_transfer_ids, transfer_request_id)
+                completed = (
+                    *journal.completed_transfer_ids,
+                    command.transfer_request_id,
+                )
                 if role == "prepared-media":
                     self._journal = journal.model_copy(
                         update={
@@ -352,25 +357,27 @@ class JobManager:
                         }
                     )
                     self._physical_busy = False
-                self._worker_running = False
+                # The queued executor inherits the manifest transfer's reservation.
+                self._worker_running = start_execution
                 self._persist()
                 self._log_event("transfer-completed", role=role)
         except (JobRejectedError, TransferFailureError):
             with self._lock:
-                self._transfer_failed()
-        finally:
-            url = ""
+                self._transfer_failed(submission)
         if start_execution:
-            with self._lock:
-                self._worker_running = True
-            self._start_task(self._execute)
+            self._start_task(lambda: self._execute(submission, cancelled))
 
-    def _execute(self) -> None:
+    def _execute(
+        self, submission: TrackingJobSubmission, cancelled: threading.Event
+    ) -> None:
+        with self._lock:
+            if not self._same_identity(submission, self._require_journal().submission):
+                return
+            if cancelled.is_set():
+                self._finish_cancelled_or_interrupted()
+                return
+        job_root = self._job_root(submission.attempt_id)
         try:
-            with self._lock:
-                journal = self._require_journal()
-                submission = journal.submission
-                job_root = self._job_root(submission.attempt_id)
             result = self.executor.execute(
                 submission,
                 ExecutionInput(
@@ -378,14 +385,14 @@ class JobManager:
                     frame_manifest=job_root / "prepared.frames.json.gz",
                 ),
                 job_root,
-                self._cancelled,
+                cancelled,
             )
-            self._publish_output(result)
             with self._lock:
-                journal = self._require_journal()
-                if self._cancelled.is_set() or journal.state != "processing":
+                journal = self._require_identity(submission)
+                if cancelled.is_set() or journal.state != "processing":
                     self._finish_cancelled_or_interrupted()
                     return
+                self._publish_output(result)
                 self._journal = journal.model_copy(
                     update={
                         "state": "output-ready",
@@ -401,10 +408,10 @@ class JobManager:
         # strand physical GPU capacity or leave an active journal indefinitely.
         except Exception:  # noqa: BLE001
             with self._lock:
-                if self._cancelled.is_set():
+                journal = self._require_identity(submission)
+                if cancelled.is_set():
                     self._finish_cancelled_or_interrupted()
                 else:
-                    journal = self._require_journal()
                     self._journal = journal.model_copy(
                         update={
                             "state": "failed",
@@ -437,8 +444,8 @@ class JobManager:
             os.close(descriptor)
         pending.replace(destination)
 
-    def _transfer_failed(self) -> None:
-        journal = self._require_journal()
+    def _transfer_failed(self, submission: TrackingJobSubmission) -> None:
+        journal = self._require_identity(submission)
         self._worker_running = False
         if self._cancelled.is_set():
             self._finish_cancelled_or_interrupted()

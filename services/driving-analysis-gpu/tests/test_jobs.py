@@ -447,6 +447,75 @@ def test_cancellation_waits_for_running_transfer_to_exit(
     assert manager.capacity == "available"
 
 
+@pytest.mark.parametrize("terminal_state", ["cancelled", "interrupted"])
+def test_execution_handoff_keeps_attempt_ownership(
+    worker_settings: WorkerSettings,
+    submission_factory: SubmissionFactory,
+    artifact_factory: ArtifactFactory,
+    terminal_state: str,
+) -> None:
+    tasks = _Tasks()
+    now = [100.0]
+    executor = _Executor(artifact_factory)
+    transfers = _Transfers()
+    manager = _manager(
+        worker_settings,
+        executor,
+        transfers,
+        start_task=tasks.start,
+        clock=lambda: now[0],
+    )
+    first = submission_factory()
+    second = submission_factory(attemptId="77777777-7777-4777-8777-777777777777")
+    manager.submit(first)
+    for _ in range(2):
+        manager.deliver_grant(_grant(first, manager.status(first)))
+        transfer = tasks.pending[0]
+        tasks.run_next()
+    execute = tasks.pending[0]
+    if terminal_state == "cancelled":
+        assert manager.cancel(_cancel(first)).state == "cancel-requested"
+    else:
+        now[0] += worker_settings.watchdog_seconds + 1
+        assert manager.expire_stale()
+    assert manager.capacity == "busy"
+    with pytest.raises(JobRejectedError) as busy:
+        manager.submit(second)
+    assert busy.value.error.code == "GPU_CAPACITY_BUSY"
+
+    tasks.run_next()
+    assert executor.calls == []
+    assert manager.status(first).state == terminal_state
+    assert manager.capacity == "available"
+    submitted = manager.submit(second)
+    transfer()
+    execute()
+    assert manager.status(second) == submitted
+    assert executor.calls == []
+    assert len(transfers.downloaded_urls) == 2
+    assert manager.capacity == "busy"
+    workspace = worker_settings.state_root / "jobs" / second.attempt_id
+    assert not workspace.exists()
+
+    for _ in range(2):
+        manager.deliver_grant(_grant(second, manager.status(second)))
+        tasks.run_next()
+    assert executor.calls == []
+    tasks.run_next()
+    assert executor.calls == [
+        (
+            second,
+            ExecutionInput(
+                workspace / "prepared.track.mp4", workspace / "prepared.frames.json.gz"
+            ),
+        )
+    ]
+    manager.deliver_grant(_grant(second, manager.status(second)))
+    tasks.run_next()
+    assert manager.status(second).state == "completed"
+    assert manager.capacity == "available"
+
+
 def test_failed_transfer_finishes_a_pending_cancellation(
     worker_settings: WorkerSettings,
     submission_factory: SubmissionFactory,
@@ -709,13 +778,10 @@ def test_output_transfer_without_an_artifact_fails_safely(
         _Executor(artifact_factory),
         _Transfers(),
     )
-    manager.submit(submission)
-
-    manager._transfer(
-        "https://r2.example/output",
-        "observation-artifact",
-        "99999999-9999-4999-8999-999999999999",
+    grant = _grant(submission, manager.submit(submission)).model_copy(
+        update={"role": "observation-artifact", "method": "PUT"}
     )
+    manager._transfer(submission, threading.Event(), grant)
 
     status = manager.status(_identity(submission))
     assert status.state == "transfer-grant-required"
