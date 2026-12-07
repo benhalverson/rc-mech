@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'vitest';
 import {
-	subjectObservationSegmentSchema,
 	type SubjectProvenance,
+	subjectObservationSegmentSchema,
 } from '../tracking/contracts';
 import {
 	assertCornerEvidenceBudget,
@@ -170,6 +170,59 @@ describe('deterministic corner evidence', () => {
 				},
 			}),
 		).toThrow(CornerEvidenceError);
+	});
+
+	test.each([
+		[100, 200],
+		[200, 200],
+		[200, 250],
+		[200, 400],
+	])(
+		'rejects an invalid gap from %i to %i ms',
+		(startTimestampMs, endTimestampMs) => {
+			const value = input();
+			expect(() =>
+				measureAcceptedSegment({
+					...value,
+					segment: {
+						...value.segment,
+						contractVersion: 'subject-observation-segment.v2',
+						gaps: [{ startTimestampMs, endTimestampMs, reason: 'missing' }],
+					},
+				}),
+			).toThrow(new CornerEvidenceError('INVALID_OBSERVATIONS'));
+		},
+	);
+
+	test('bounds the number of prepared frames skipped by a closed gap', () => {
+		const value = input();
+		const end = MAX_CORNER_EVIDENCE_FRAMES + 101;
+		value.manifest.frames = Array.from(
+			{ length: MAX_CORNER_EVIDENCE_FRAMES + 2 },
+			(_, index) => ({
+				preparedFrameIndex: index,
+				frameIndex: index + 1,
+				timestampMs: index + 100,
+			}),
+		);
+		value.window.endTimestampMs = end + 1;
+		value.manifest.window.endTimestampMs = end + 1;
+		expect(() =>
+			measureAcceptedSegment({
+				...value,
+				segment: {
+					...value.segment,
+					contractVersion: 'subject-observation-segment.v2',
+					observations: [
+						observation(100, 1, 0.2),
+						observation(end, end - 99, 0.9),
+					],
+					gaps: [
+						{ startTimestampMs: 101, endTimestampMs: end, reason: 'missing' },
+					],
+				},
+			}),
+		).toThrow(new CornerEvidenceError('INVALID_OBSERVATIONS'));
 	});
 
 	test('rejects a closed gap that contains a claimed observation', () => {

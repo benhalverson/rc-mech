@@ -85,10 +85,13 @@ describe('Driving-analysis routes', () => {
 	});
 	test('returns one stable accepted creation without waiting for processing', async () => {
 		const create = vi.fn(async () => ({ analysis, created: true }));
+		const page = { drivingAnalyses: [analysis], nextCursor: analysis.id };
+		const list = vi.fn(async () => page);
 		const get = vi.fn(async () => analysis);
 		const retry = vi.fn(async () => ({ analysis, retried: true }));
 		const cancel = vi.fn(async () => analysis);
 		const authority = {
+			list,
 			create,
 			get,
 			cancel,
@@ -99,6 +102,15 @@ describe('Driving-analysis routes', () => {
 				authority) satisfies AppDependencies['drivingAnalysisAuthority'],
 		});
 		const path = '/api/v1/cars/car-1/drives/drive-1/driving-analyses';
+		const history = await request(`${path}?cursor=${ANALYSIS_ID}`);
+		expect(history.status).toBe(200);
+		expect(await history.json()).toEqual(page);
+		expect(list).toHaveBeenCalledWith(
+			'owner-1',
+			'car-1',
+			'drive-1',
+			ANALYSIS_ID,
+		);
 		const cancelPath = '/api/v1/driving-analyses/analysis-1/cancel';
 		expect((await request(cancelPath, { ...json({}), body: '{' })).status).toBe(
 			400,

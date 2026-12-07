@@ -1222,6 +1222,21 @@ describe('TrackingAuthority', () => {
 		).toMatchObject({ lifecycle: 'completed', progress: 100 });
 	});
 
+	test('requires a saved outcome to credit an accepted artifact with progress', async () => {
+		const { authority, segment, database } = await createAttemptAuthority();
+		await makeOutputReady(authority);
+		await authority.acceptArtifact(
+			await preparePromotion(authority, segment.specificationDigest),
+		);
+		await drizzle(database)
+			.update(trackingSegment)
+			.set({ outcome: null })
+			.where(eq(trackingSegment.id, SEGMENT_ID));
+		expect(
+			await authority.publicState(OWNER_ID, ANALYSIS_ID, RUN_ID),
+		).toMatchObject({ lifecycle: 'running', progress: 0 });
+	});
+
 	test('loads only the current prepared manifest and rejects missing authority', async () => {
 		const { authority, database } = await createAttemptAuthority();
 		const identity = {

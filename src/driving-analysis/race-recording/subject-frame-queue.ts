@@ -43,10 +43,6 @@ export class SubjectFrameQueue {
 		if (pending) return this.forRequest(await pending, command.includeImage);
 		if (this.pending.size >= MAX_PENDING) throw new Error('SUBJECT_FRAME_BUSY');
 		const result = this.tail.then(async () => {
-			const available =
-				this.read(key) ??
-				(!command.includeImage ? this.read(imageKey) : undefined);
-			if (available) return this.forRequest(available, command.includeImage);
 			const frame = await this.load(command);
 			this.remember(key, frame);
 			return frame;
@@ -87,14 +83,14 @@ export class SubjectFrameQueue {
 		// Count UTF-16 conservatively, including key and fixed metadata overhead.
 		const bytes = ((result.imageBase64?.length ?? 0) + key.length) * 2 + 512;
 		if (bytes > MAX_CACHE_BYTES) return;
-		while (
-			this.cache.size >= MAX_CACHE_ENTRIES ||
-			this.cacheBytes + bytes > MAX_CACHE_BYTES
-		) {
-			const oldest = this.cache.entries().next().value;
-			if (!oldest) break;
-			this.cache.delete(oldest[0]);
-			this.cacheBytes -= oldest[1].bytes;
+		for (const [oldestKey, oldest] of this.cache) {
+			if (
+				this.cache.size < MAX_CACHE_ENTRIES &&
+				this.cacheBytes + bytes <= MAX_CACHE_BYTES
+			)
+				break;
+			this.cache.delete(oldestKey);
+			this.cacheBytes -= oldest.bytes;
 		}
 		this.cache.set(key, {
 			result: { ...result },

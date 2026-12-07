@@ -267,6 +267,22 @@ describe('tracking provider contracts', () => {
 		for (const invalid of [
 			{
 				...segment,
+				contractVersion: 'subject-observation-segment.v2',
+				gaps: [
+					{ startTimestampMs: 150, endTimestampMs: 200, reason: 'missing' },
+					{ startTimestampMs: 200, endTimestampMs: 250, reason: 'missing' },
+				],
+			},
+			{
+				...segment,
+				contractVersion: 'subject-observation-segment.v2',
+				gaps: [
+					{ startTimestampMs: 150, endTimestampMs: 250, reason: 'missing' },
+				],
+				openGap: { startTimestampMs: 250, reason: 'missing' },
+			},
+			{
+				...segment,
 				unknown: true,
 			},
 			{

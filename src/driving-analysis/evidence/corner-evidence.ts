@@ -346,9 +346,8 @@ const assertObservationContinuity = (
 			if (index === 0 || gap.endTimestampMs <= gap.startTimestampMs)
 				throw new CornerEvidenceError('INVALID_OBSERVATIONS');
 			while (
-				framePosition < input.manifest.frames.length &&
 				(input.manifest.frames[framePosition]?.timestampMs ?? Infinity) <
-					gap.endTimestampMs
+				gap.endTimestampMs
 			) {
 				framePosition += 1;
 				if (framePosition - seedIndex > MAX_CORNER_EVIDENCE_FRAMES)
