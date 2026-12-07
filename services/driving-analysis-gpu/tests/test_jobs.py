@@ -453,6 +453,7 @@ def test_execution_handoff_keeps_attempt_ownership(
     submission_factory: SubmissionFactory,
     artifact_factory: ArtifactFactory,
     terminal_state: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     tasks = _Tasks()
     now = [100.0]
@@ -467,22 +468,33 @@ def test_execution_handoff_keeps_attempt_ownership(
     )
     first = submission_factory()
     second = submission_factory(attemptId="77777777-7777-4777-8777-777777777777")
+
+    def interrupt_at_handoff(message: str) -> None:
+        event = json.loads(message)
+        if (
+            event["event"] != "transfer-completed"
+            or event["role"] != "frame-manifest"
+            or event["attemptId"] != first.attempt_id
+        ):
+            return
+        # Observe the manifest commit before the transfer can schedule execution.
+        if terminal_state == "cancelled":
+            assert manager.cancel(_cancel(first)).state == "cancel-requested"
+        else:
+            now[0] += worker_settings.watchdog_seconds + 1
+            assert manager.expire_stale()
+        assert manager.capacity == "busy"
+        with pytest.raises(JobRejectedError) as busy:
+            manager.submit(second)
+        assert busy.value.error.code == "GPU_CAPACITY_BUSY"
+
+    monkeypatch.setattr(jobs_module.logger, "info", interrupt_at_handoff)
     manager.submit(first)
     for _ in range(2):
         manager.deliver_grant(_grant(first, manager.status(first)))
         transfer = tasks.pending[0]
         tasks.run_next()
     execute = tasks.pending[0]
-    if terminal_state == "cancelled":
-        assert manager.cancel(_cancel(first)).state == "cancel-requested"
-    else:
-        now[0] += worker_settings.watchdog_seconds + 1
-        assert manager.expire_stale()
-    assert manager.capacity == "busy"
-    with pytest.raises(JobRejectedError) as busy:
-        manager.submit(second)
-    assert busy.value.error.code == "GPU_CAPACITY_BUSY"
-
     tasks.run_next()
     assert executor.calls == []
     assert manager.status(first).state == terminal_state
@@ -514,6 +526,52 @@ def test_execution_handoff_keeps_attempt_ownership(
     tasks.run_next()
     assert manager.status(second).state == "completed"
     assert manager.capacity == "available"
+
+
+def test_cancellation_can_arrive_while_output_is_staged(
+    worker_settings: WorkerSettings,
+    submission_factory: SubmissionFactory,
+    artifact_factory: ArtifactFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tasks = _Tasks()
+    manager = _manager(
+        worker_settings,
+        _Executor(artifact_factory),
+        _Transfers(),
+        start_task=tasks.start,
+    )
+    submission = submission_factory()
+    manager.submit(submission)
+    for _ in range(2):
+        manager.deliver_grant(_grant(submission, manager.status(submission)))
+        tasks.run_next()
+
+    staging = threading.Event()
+    resume = threading.Event()
+    read_bytes = Path.read_bytes
+
+    def pause_read(path: Path) -> bytes:
+        staging.set()
+        assert resume.wait(timeout=5)
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", pause_read)
+    worker = threading.Thread(target=tasks.run_next)
+    worker.start()
+    try:
+        assert staging.wait(timeout=5)
+        assert manager.cancel(_cancel(submission)).state == "cancel-requested"
+        assert manager.capacity == "busy"
+    finally:
+        resume.set()
+        worker.join(timeout=5)
+
+    assert manager.status(submission).state == "cancelled"
+    assert manager.capacity == "available"
+    workspace = worker_settings.state_root / "jobs" / submission.attempt_id
+    assert not (workspace / "observations.json.gz").exists()
+    assert not (workspace / "observations.json.pending").exists()
 
 
 def test_failed_transfer_finishes_a_pending_cancellation(

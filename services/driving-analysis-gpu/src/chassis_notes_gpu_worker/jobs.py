@@ -387,12 +387,15 @@ class JobManager:
                 job_root,
                 cancelled,
             )
+            destination = self._output_path(submission.attempt_id)
+            pending = self._stage_output(result, destination)
             with self._lock:
                 journal = self._require_identity(submission)
                 if cancelled.is_set() or journal.state != "processing":
+                    pending.unlink()
                     self._finish_cancelled_or_interrupted()
                     return
-                self._publish_output(result)
+                pending.replace(destination)
                 self._journal = journal.model_copy(
                     update={
                         "state": "output-ready",
@@ -425,8 +428,7 @@ class JobManager:
                     self._persist()
                     self._log_event("execution-failed", outcome="failed")
 
-    def _publish_output(self, result: ExecutionOutput) -> None:
-        destination = self._output_path(result.artifact.attempt_id)
+    def _stage_output(self, result: ExecutionOutput, destination: Path) -> Path:
         pending = destination.with_suffix(".pending")
         value = result.path.read_bytes()
         segment = result.artifact.segment
@@ -442,7 +444,7 @@ class JobManager:
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
-        pending.replace(destination)
+        return pending
 
     def _transfer_failed(self, submission: TrackingJobSubmission) -> None:
         journal = self._require_identity(submission)
