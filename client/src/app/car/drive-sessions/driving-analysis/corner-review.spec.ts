@@ -1,4 +1,4 @@
-import { provideHttpClient } from '@angular/common/http';
+import { provideHttpClient, withInterceptors } from '@angular/common/http';
 import {
 	HttpTestingController,
 	provideHttpClientTesting,
@@ -14,6 +14,7 @@ import {
 } from './corner-review.models';
 import { CornerReviewGateway } from './corner-review-gateway';
 import { CornerReviewStore } from './corner-review-store';
+import { serveAnalysisDetail } from './driving-analysis.testing';
 import { DrivingAnalysisRequestIdentityCapability } from './driving-analysis-request-identity';
 
 const evidence: Review = {
@@ -72,7 +73,7 @@ describe('Corner review', () => {
 	beforeEach(() => {
 		TestBed.configureTestingModule({
 			providers: [
-				provideHttpClient(),
+				provideHttpClient(withInterceptors([serveAnalysisDetail])),
 				provideHttpClientTesting(),
 				provideRouter([]),
 				CornerReviewGateway,

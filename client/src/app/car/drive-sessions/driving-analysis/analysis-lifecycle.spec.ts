@@ -1,10 +1,16 @@
-import { provideHttpClient } from '@angular/common/http';
+import {
+	type HttpInterceptorFn,
+	HttpResponse,
+	provideHttpClient,
+	withInterceptors,
+} from '@angular/common/http';
 import {
 	HttpTestingController,
 	provideHttpClientTesting,
 } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
+import { of } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
 	type AnalysisLifecycle,
@@ -12,6 +18,7 @@ import {
 } from './analysis-lifecycle-gateway';
 import { CornerReview } from './corner-review';
 import { CornerReviewStore } from './corner-review-store';
+import { analysis, serveAnalysisDetail } from './driving-analysis.testing';
 import { DrivingAnalysisRequestIdentityCapability } from './driving-analysis-request-identity';
 
 const state = (status: AnalysisLifecycle['status']): AnalysisLifecycle => ({
@@ -26,34 +33,29 @@ const state = (status: AnalysisLifecycle['status']): AnalysisLifecycle => ({
 			? { code: 'PROCESSING_REJECTED', retryable: false }
 			: null,
 });
-const analysis = {
-	id: 'analysis-1',
-	requestId: 'request-1',
-	carId: 'car-1',
-	driveSessionId: 'drive-1',
-	raceVideoId: 'video-1',
-	raceWindow: { startTimestampMs: 0, endTimestampMs: 1000 },
-	approvedTrackMapVersionId: 'map-1',
-	subjectSeed: {
-		timestampMs: 0,
-		frameIndex: 0,
-		identity: 'subject-1',
-		box: { x: 0, y: 0, width: 0.1, height: 0.1 },
-	},
-	sourceLayout: {
-		version: 'fixed-track-view.v1',
-		digest: 'a'.repeat(64),
-		width: 320,
-		height: 180,
-		trackView: { x: 0, y: 1 / 3, width: 1, height: 2 / 3 },
-	},
-	lifecycle: 'preparation',
-	status: 'queued',
-	stage: 'preparation',
-	progress: 0,
-	stateVersion: 1,
-	createdAt: '2026-08-17T18:00:00.000Z',
-	updatedAt: '2026-08-17T18:00:00.000Z',
+
+const serveCornerEvidence: HttpInterceptorFn = (request, next) => {
+	if (request.url === '/api/v1/driving-analyses/analysis-1/clips')
+		return of(new HttpResponse({ body: { clips: [] } }));
+	if (request.url === '/api/v1/driving-analyses/analysis-1/evidence')
+		return of(
+			new HttpResponse({
+				body: {
+					evidence: {
+						analysisId: analysis.id,
+						carId: analysis.carId,
+						driveSessionId: analysis.driveSessionId,
+						stateVersion: 1,
+						status: 'running',
+						runId: null,
+						trackMapVersionId: 'map-1',
+						tieToleranceMs: null,
+						corners: [],
+					},
+				},
+			}),
+		);
+	return next(request);
 };
 
 describe('Analysis lifecycle controls', () => {
@@ -61,7 +63,9 @@ describe('Analysis lifecycle controls', () => {
 	beforeEach(() => {
 		TestBed.configureTestingModule({
 			providers: [
-				provideHttpClient(),
+				provideHttpClient(
+					withInterceptors([serveAnalysisDetail, serveCornerEvidence]),
+				),
 				provideHttpClientTesting(),
 				provideRouter([]),
 				CornerReviewStore,
@@ -72,36 +76,58 @@ describe('Analysis lifecycle controls', () => {
 		http = TestBed.inject(HttpTestingController);
 	});
 	afterEach(() => {
-		http.verify();
-		TestBed.resetTestingModule();
+		try {
+			http.verify();
+		} finally {
+			TestBed.resetTestingModule();
+		}
 	});
 	const flushReads = (lifecycle: AnalysisLifecycle) => {
 		TestBed.tick();
 		for (const request of http.match((request) =>
-			request.url.endsWith('/clips'),
-		))
-			request.flush({ clips: [] });
-		for (const request of http.match((request) =>
 			request.url.endsWith('/lifecycle'),
 		))
 			request.flush({ lifecycle });
-		for (const request of http.match((request) =>
-			request.url.endsWith('/evidence'),
-		))
-			request.flush({
-				evidence: {
-					analysisId: 'analysis-1',
-					carId: 'car-1',
-					driveSessionId: 'drive-1',
-					stateVersion: 1,
-					status: 'running',
-					runId: null,
-					trackMapVersionId: 'map-1',
-					tieToleranceMs: null,
-					corners: [],
-				},
-			});
 	};
+	it('polls the current analysis, backs off in a hidden tab, and stops after completion', async () => {
+		vi.useFakeTimers();
+		try {
+			const store = TestBed.inject(CornerReviewStore);
+			const detailReload = vi.spyOn(store.correctionAnalysisResource, 'reload');
+			const lifecycleUrl = '/api/v1/driving-analyses/analysis-1/lifecycle';
+			store.visibility.hidden.set(false);
+			store.selectAnalysis({ analysisId: analysis.id });
+			TestBed.tick();
+			const initial = http.expectOne(lifecycleUrl);
+			await vi.advanceTimersByTimeAsync(3_000);
+			http.expectNone(lifecycleUrl);
+			expect(detailReload).not.toHaveBeenCalled();
+			initial.flush({ lifecycle: state('queued') });
+			await vi.advanceTimersByTimeAsync(3_000);
+			TestBed.tick();
+			http.expectOne(lifecycleUrl).flush({ lifecycle: state('running') });
+			expect(detailReload).toHaveBeenCalledOnce();
+			await vi.advanceTimersByTimeAsync(0);
+
+			store.visibility.hidden.set(true);
+			TestBed.tick();
+			detailReload.mockClear();
+			await vi.advanceTimersByTimeAsync(29_999);
+			http.expectNone(lifecycleUrl);
+			await vi.advanceTimersByTimeAsync(1);
+			TestBed.tick();
+			http.expectOne(lifecycleUrl).flush({ lifecycle: state('completed') });
+			expect(detailReload).toHaveBeenCalledOnce();
+			await vi.advanceTimersByTimeAsync(0);
+			detailReload.mockClear();
+			await vi.advanceTimersByTimeAsync(30_000);
+			TestBed.tick();
+			http.expectNone(lifecycleUrl);
+			expect(detailReload).not.toHaveBeenCalled();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 	it('reports lifecycle read failures safely and recovers through Refresh', async () => {
 		const fixture = TestBed.createComponent(CornerReview);
 		fixture.componentRef.setInput('analysisId', 'analysis-1');
