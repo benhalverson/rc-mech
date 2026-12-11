@@ -236,6 +236,7 @@ it.each([
 	'ready',
 	'failed-context',
 	'already-running',
+	'wrong-analysis',
 	'wrong-recording',
 ] as const)('reopens correction with %s context', async (scenario) => {
 	TestBed.configureTestingModule({
@@ -298,15 +299,19 @@ it.each([
 			drivingAnalysis:
 				scenario === 'already-running'
 					? { ...analysis, lifecycle: 'tracking', status: 'running' }
-					: analysis,
+					: {
+							...analysis,
+							id: scenario === 'wrong-analysis' ? 'other' : analysis.id,
+						},
 		});
-		if (scenario === 'already-running') {
+		if (scenario === 'already-running' || scenario === 'wrong-analysis') {
 			await vi.waitFor(() =>
 				expect(store.correctionAnalysisResource.hasValue()).toBe(true),
 			);
 			TestBed.tick();
 			http.expectNone('/api/v1/race-videos/video-1');
 			expect(store.correction()).toBeNull();
+			if (scenario === 'wrong-analysis') expect(store.analysis()).toBeNull();
 			return;
 		}
 		const source = await vi.waitFor(() => {

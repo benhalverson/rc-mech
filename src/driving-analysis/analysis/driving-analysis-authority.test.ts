@@ -314,6 +314,93 @@ const expectCode = async (
 };
 
 describe('DrivingAnalysisAuthority', () => {
+	test('paginates retained history newest first, breaking timestamp ties by id', async () => {
+		const { authority, database } = await fixture();
+		await authority.create(command());
+		const [template] = await database.select().from(drivingAnalysis);
+		const ids = Array.from({ length: 10 }, () => crypto.randomUUID()).sort();
+		const createdAt = new Date(NOW.getTime() + 1000).toISOString();
+		for (const id of ids) {
+			await database.insert(drivingAnalysis).values({
+				...template,
+				id,
+				requestId: crypto.randomUUID(),
+				workflowId: id,
+				createdAt,
+				updatedAt: createdAt,
+			});
+		}
+		const first = await authority.list(OWNER_ID, CAR_ID, DRIVE_ID);
+		expect(first.drivingAnalyses.map(({ id }) => id)).toEqual(
+			[...ids].reverse(),
+		);
+		expect(first.nextCursor).toBe(ids[0]);
+		const second = await authority.list(OWNER_ID, CAR_ID, DRIVE_ID, ids[0]);
+		expect(second.drivingAnalyses.map(({ id }) => id)).toEqual([ANALYSIS_ID]);
+		expect(second.nextCursor).toBeNull();
+		const withinTie = await authority.list(OWNER_ID, CAR_ID, DRIVE_ID, ids[1]);
+		expect(withinTie.drivingAnalyses.map(({ id }) => id)).toEqual([
+			ids[0],
+			ANALYSIS_ID,
+		]);
+	});
+
+	test('requires an owned session and an analysis cursor from that same session', async () => {
+		const { authority, database } = await fixture();
+		await authority.create(command());
+		await expectCode(
+			authority.list('other-owner', CAR_ID, DRIVE_ID),
+			'NOT_FOUND',
+		);
+		for (const cursor of ['invalid', crypto.randomUUID()]) {
+			await expectCode(
+				authority.list(OWNER_ID, CAR_ID, DRIVE_ID, cursor),
+				'INVALID_INPUT',
+			);
+		}
+		const otherCar = crypto.randomUUID();
+		await database.insert(car).values({
+			id: otherCar,
+			ownerId: OWNER_ID,
+			name: 'Truggy',
+			createdAt: NOW.toISOString(),
+		});
+		for (const carId of [CAR_ID, otherCar]) {
+			const driveId = crypto.randomUUID();
+			await database.insert(driveSession).values({
+				id: driveId,
+				carId,
+				startedAt: NOW.toISOString(),
+			});
+			await expectCode(
+				authority.list(OWNER_ID, carId, driveId, ANALYSIS_ID),
+				'INVALID_INPUT',
+			);
+		}
+	});
+
+	test('skips a result removed during hydration and propagates other read failures', async () => {
+		const { authority } = await fixture();
+		await authority.create(command());
+		const get = vi.spyOn(authority, 'get');
+		get.mockRejectedValueOnce(
+			new DrivingAnalysisAuthorityError('NOT_FOUND', 'Removed'),
+		);
+		await expect(authority.list(OWNER_ID, CAR_ID, DRIVE_ID)).resolves.toEqual({
+			drivingAnalyses: [],
+			nextCursor: null,
+		});
+		for (const failure of [
+			new DrivingAnalysisAuthorityError('CONFLICT', 'Conflicting state'),
+			new Error('Storage failure'),
+		]) {
+			get.mockRejectedValueOnce(failure);
+			await expect(authority.list(OWNER_ID, CAR_ID, DRIVE_ID)).rejects.toBe(
+				failure,
+			);
+		}
+	});
+
 	test('creation replay does not restart a terminal workflow', async () => {
 		const { authority, startProcessing } = await fixture();
 		await authority.create(command());

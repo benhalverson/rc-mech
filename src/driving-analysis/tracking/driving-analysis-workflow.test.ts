@@ -840,6 +840,47 @@ describe('DrivingAnalysisWorkflow', () => {
 		);
 	});
 
+	test('a restarted workflow uses the saved correction without waiting for its original event', async () => {
+		const value = coreWorkflowFixture();
+		const segmentId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+		Object.assign(value.getContext(), {
+			segmentId,
+			acceptedArtifactId: ATTEMPT_ID,
+			outcome: 'completed',
+		});
+		value.authority.publicProvenance.mockResolvedValueOnce({
+			runId: RUN_ID,
+			profileDigest: PROFILE_DIGEST,
+			segments: [
+				{
+					segmentId,
+					order: 1,
+					outcome: 'completed',
+					gap: null,
+					artifact: null,
+				},
+			],
+		});
+		await value.workflow.run(
+			workflowEvent(),
+			value.steps as unknown as WorkflowStep,
+		);
+		expect(value.authority.workflowContext).toHaveBeenCalledWith({
+			ownerId: OWNER_ID,
+			analysisId: ANALYSIS_ID,
+			runId: RUN_ID,
+			workflowId: WORKFLOW_ID,
+			segmentId,
+		});
+		expect(value.steps.waitForEvent).not.toHaveBeenCalled();
+		expect(value.steps.names).toContain(
+			`${segmentId}-commit-accepted-corner-evidence-accepted-replay`,
+		);
+		expect(value.evidence.commit).toHaveBeenCalledWith(
+			expect.objectContaining({ segmentId }),
+		);
+	});
+
 	test('a correction acquires fresh FIFO capacity and replay never resubmits it', async () => {
 		const value = coreWorkflowFixture();
 		value.getContext().acceptedArtifactId = ATTEMPT_ID;

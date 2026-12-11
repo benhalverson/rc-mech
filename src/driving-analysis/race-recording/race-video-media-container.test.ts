@@ -618,6 +618,19 @@ describe('Race-video media container adapter', () => {
 		expect(configured.sleepAfter).toBe('5m');
 		expect(configured.enableInternet).toBe(false);
 		expect(configured.pingEndpoint).toBe('driving-analysis-media/health');
+		vi.spyOn(configured, 'renewActivityTimeout').mockImplementation(() => {});
+		vi.spyOn(configured, 'startAndWaitForPorts').mockResolvedValue(undefined);
+		await expect(
+			configured.selectSubjectFrame({
+				source: {
+					objectKey: OBJECT_KEY,
+					byteCount: 4,
+					checksumSha256: SOURCE_SHA,
+				},
+				selection: { kind: 'frame', frameIndex: 0 },
+				includeImage: false,
+			}),
+		).rejects.toThrow('SUBJECT_FRAME_SOURCE_UNAVAILABLE');
 		const instance = Object.create(
 			RaceVideoMediaContainer.prototype,
 		) as RaceVideoMediaContainer;

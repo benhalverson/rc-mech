@@ -196,6 +196,14 @@ describe('SubjectReidentification', () => {
 			expect(f.play).toHaveBeenCalledOnce();
 		},
 	);
+	it('ignores a stale playback click after the gap context clears', async () => {
+		const f = await playbackSetup();
+		f.video.currentTime = 0.5;
+		f.store.context.set(null);
+		f.click('Play from before gap');
+		expect(f.video.currentTime).toBe(0.5);
+		expect(f.play).not.toHaveBeenCalled();
+	});
 	it.each([550, 650])(
 		'selects the first verified frame at or after playback at %s ms',
 		async (timestampMs) => {

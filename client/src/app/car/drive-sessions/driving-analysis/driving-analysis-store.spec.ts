@@ -498,6 +498,23 @@ describe('DrivingAnalysisStore', () => {
 		);
 	});
 
+	it.each(['cancelled', 'running'] as const)(
+		'retires the session request identity on restart only after a terminal result (%s)',
+		async (status) => {
+			store.selectCar('car-1');
+			const identity = TestBed.inject(DrivingAnalysisRequestIdentityCapability);
+			analyses.create.mockReturnValueOnce(of(analysis({ status })));
+			store.createAnalysis(analysisCommand());
+			await vi.waitFor(() => expect(store.analysis()?.status).toBe(status));
+			store.createAnalysis(analysisCommand());
+			if (status === 'cancelled') {
+				expect(identity.clear).toHaveBeenCalledWith('drive-1');
+			} else {
+				expect(identity.clear).not.toHaveBeenCalledWith('drive-1');
+			}
+		},
+	);
+
 	it('retries an eligible analysis through a fresh monitored workflow', async () => {
 		store.retryAnalysis();
 		expect(analyses.retry).not.toHaveBeenCalled();

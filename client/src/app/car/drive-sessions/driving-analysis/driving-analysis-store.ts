@@ -680,7 +680,9 @@ export const DrivingAnalysisStore = signalStore(
 				const previous = store.analysisCreation().analysis;
 				if (
 					previous?.driveSessionId === command.driveSessionId &&
-					['completed', 'failed', 'cancelled', 'deleted'].includes(previous.status)
+					['completed', 'failed', 'cancelled', 'deleted'].includes(
+						previous.status,
+					)
 				) {
 					// A new run after a terminal result is a new user action. Keep
 					// the new identity stable if its submission must be retried.
