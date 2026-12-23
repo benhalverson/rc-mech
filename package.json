@@ -29,7 +29,7 @@
 		"check": "tsc --noEmit && pnpm check:client && wrangler deploy --dry-run --env=\"\""
 	},
 	"dependencies": {
-		"@better-auth/drizzle-adapter": "^1.6.26",
+		"@better-auth/drizzle-adapter": "^1.7.7",
 		"@better-auth/passkey": "^1.6.26",
 		"@cloudflare/containers": "0.3.7",
 		"@scalar/hono-api-reference": "^0.11.13",
